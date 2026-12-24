@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const DEFAULT_CLEANUP_MODEL: &str = "qwen/qwen3.8-27b";
-
+pub const DEFAULT_GROQ_MODEL: &str = "whisper-large-v3-turbo";
 /// Bumped when a file written by an older build needs a one-time rewrite.
-/// Version 3 added `text_injectors`, the ordered TextInjector list (ADR-0004).
-const CURRENT_VERSION: u32 = 3;
+/// Version 4 enables 30-day History retention by default; version 5 adds the
+/// Groq transcription model selected from the user's live model catalog.
+const CURRENT_VERSION: u32 = 5;
 
 /// The default injector order: the clipboard path leads, and ydotool is the
 /// documented-never-required fallback (ADR-0004).
@@ -57,10 +58,13 @@ impl Default for Config {
             version: CURRENT_VERSION,
             trigger_key: "ControlRight".to_owned(),
             active_provider: ProviderId::default(),
-            providers: Providers::default(),
+            providers: Providers {
+                groq_model: DEFAULT_GROQ_MODEL.to_owned(),
+                ..Providers::default()
+            },
             cleanup: Cleanup::default(),
             dictionary: Vec::new(),
-            retention_days: None,
+            retention_days: Some(30),
             text_injectors: DEFAULT_TEXT_INJECTORS
                 .iter()
                 .map(|name| name.to_string())
@@ -109,6 +113,8 @@ impl ProviderId {
 pub struct Providers {
     pub elevenlabs_key: Option<String>,
     pub groq_key: Option<String>,
+    /// A model ID returned by Groq's authenticated model catalog.
+    pub groq_model: String,
 }
 
 impl Providers {
@@ -288,6 +294,16 @@ impl ConfigStore {
     fn migrate(&self, mut config: Config) -> Result<Config, ConfigError> {
         if config.version >= CURRENT_VERSION {
             return Ok(config);
+        }
+
+        if config.retention_days.is_none() {
+            config.retention_days = Some(30);
+        }
+        if config.providers.groq_model.is_empty() {
+            config.providers.groq_model = DEFAULT_GROQ_MODEL.to_owned();
+        }
+        if config.cleanup.model.is_empty() {
+            config.cleanup.model = DEFAULT_CLEANUP_MODEL.to_owned();
         }
 
         let had_no_choice = config.active_provider == ProviderId::ElevenLabs
@@ -474,7 +490,8 @@ mod tests {
             vec!["clipboard".to_owned(), "ydotool".to_owned()],
             "a file from before the field got the default order"
         );
-        assert_eq!(config.version, 3);
+        assert_eq!(config.version, 5);
+        assert_eq!(config.retention_days, Some(30));
         assert_eq!(
             store.load().expect("reload").text_injectors,
             config.text_injectors,

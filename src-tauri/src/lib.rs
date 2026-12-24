@@ -148,6 +148,23 @@ fn config_snapshot(state: State<'_, AppState>) -> Result<ConfigSnapshot, String>
 
 #[tauri::command]
 fn update_cleanup(state: State<'_, AppState>, cleanup: Cleanup) -> Result<ConfigSnapshot, String> {
+    let current = current_config(&state.loaded)?;
+    if cleanup.model != current.cleanup.model {
+        let key = current
+            .providers
+            .groq_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| "Add a Groq API key before choosing a Cleanup model.".to_owned())?;
+        let models = transcribe::groq_models(key).map_err(|error| error.to_string())?;
+        if !models.iter().any(|candidate| {
+            candidate.id == cleanup.model
+                && candidate.active
+                && !candidate.id.to_lowercase().contains("whisper")
+        }) {
+            return Err("That Cleanup model is not in Groq's active model list.".to_owned());
+        }
+    }
     mutate_config(&state, |config| {
         config.cleanup = cleanup;
     })
@@ -236,6 +253,43 @@ fn update_provider_key(
     })
 }
 
+#[tauri::command]
+fn update_groq_model(state: State<'_, AppState>, model: String) -> Result<ConfigSnapshot, String> {
+    let model = model.trim().to_owned();
+    if model.is_empty() {
+        return Err("Choose a model from Groq's model list.".to_owned());
+    }
+    let config = current_config(&state.loaded)?;
+    let key = config
+        .providers
+        .groq_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| "Add a Groq API key before choosing a model.".to_owned())?;
+    let models = transcribe::groq_models(key).map_err(|error| error.to_string())?;
+    if !models
+        .iter()
+        .any(|candidate| candidate.id == model && candidate.active)
+    {
+        return Err("That model is not in Groq's active model list.".to_owned());
+    }
+    mutate_config(&state, |config| {
+        config.providers.groq_model = model;
+    })
+}
+
+#[tauri::command]
+fn groq_models(state: State<'_, AppState>) -> Result<Vec<transcribe::GroqModel>, String> {
+    let config = current_config(&state.loaded)?;
+    let key = config
+        .providers
+        .groq_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| "Add a Groq API key to load its model list.".to_owned())?;
+    transcribe::groq_models(key).map_err(|error| error.to_string())
+}
+
 /// A real request with the key under test. The failure keeps the one
 /// vocabulary, so the wizard and Speech say what the Pill would say.
 #[tauri::command]
@@ -253,7 +307,10 @@ fn test_provider(state: State<'_, AppState>, provider: ProviderId) -> Result<(),
         })?
         .clone();
 
-    let result = transcribe::key_test(transcribe::transcriber_for(provider).as_ref(), &key);
+    let result = transcribe::key_test(
+        transcribe::transcriber_for(provider, &config.providers.groq_model).as_ref(),
+        &key,
+    );
     match result {
         Ok(_) => Ok(()),
         Err(error) => {
@@ -300,8 +357,16 @@ fn dictation_retry(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn history_list(state: State<'_, AppState>, query: String) -> Result<Vec<Entry>, String> {
-    state.history.list(&query).map_err(fail)
+fn history_list(
+    state: State<'_, AppState>,
+    query: String,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Entry>, String> {
+    state
+        .history
+        .page(&query, offset, limit.min(200))
+        .map_err(fail)
 }
 
 #[tauri::command]
@@ -521,6 +586,8 @@ pub fn run() {
             update_dictionary,
             update_provider,
             update_provider_key,
+            update_groq_model,
+            groq_models,
             update_trigger_key,
             test_provider,
             app_info,

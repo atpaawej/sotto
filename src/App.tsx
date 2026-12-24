@@ -31,6 +31,8 @@ import {
   updatePillVisibility,
   updateProvider,
   updateProviderKey,
+  updateGroqModel,
+  readGroqModels,
   updateRetention,
   updateTriggerKey,
   type Access,
@@ -45,6 +47,7 @@ import {
   type InsightsSnapshot,
   type PillVisibility,
   type ProviderId,
+  type GroqModel,
   type UpdateStatus,
 } from "./lib/api";
 import Wizard from "./Wizard";
@@ -63,6 +66,8 @@ const SECTIONS = [
   { id: "history", label: "History" },
   { id: "about", label: "About" },
 ] as const;
+
+const HISTORY_PAGE_SIZE = 50;
 
 type SectionId = (typeof SECTIONS)[number]["id"];
 
@@ -918,8 +923,33 @@ function CleanupSection({
 }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [models, setModels] = useState<GroqModel[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
 
   const cleanup = snapshot?.config.cleanup;
+  const groqKey = snapshot?.config.providers.groq_key;
+
+  useEffect(() => {
+    if (!groqKey) {
+      setModels([]);
+      return;
+    }
+    let cancelled = false;
+    setModelsLoading(true);
+    readGroqModels()
+      .then((items) => {
+        if (!cancelled) setModels(items);
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled) setError(String(reason));
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [groqKey]);
 
   async function save(next: Cleanup) {
     setSaving(true);
@@ -987,11 +1017,36 @@ function CleanupSection({
             </dd>
           </div>
 
-          <Row
-            label="Model"
-            value={<span className="mono">{cleanup.model}</span>}
-            hint="Uses your Groq key with reasoning disabled for low latency."
-          />
+          <div className="row">
+            <dt className="row-label">Model</dt>
+            <dd className="row-value">
+              <select
+                className="text-input"
+                aria-label="Cleanup model"
+                value={cleanup.model}
+                disabled={saving || modelsLoading || models.length === 0}
+                onChange={(event) =>
+                  void save({ ...cleanup, model: event.target.value })
+                }
+              >
+                {models
+                  .filter((model) => !model.id.toLowerCase().includes("whisper"))
+                  .map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.id}
+                    </option>
+                  ))}
+                {!models.some((model) => model.id === cleanup.model) && (
+                  <option value={cleanup.model}>{cleanup.model}</option>
+                )}
+              </select>
+              <p className="row-hint">
+                {modelsLoading
+                  ? "Loading active models from Groq…"
+                  : "Choose an active Groq model for Cleanup."}
+              </p>
+            </dd>
+          </div>
 
           <RuleToggle
             label="Fillers"
@@ -1247,6 +1302,9 @@ function HistorySection({
   const [deletingAll, setDeletingAll] = useState(false);
   const [savingRetention, setSavingRetention] = useState(false);
   const [reload, setReload] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const historyRequest = useRef(0);
   const audio = useRef<HTMLAudioElement | null>(null);
   const audioUrl = useRef<string | null>(null);
   const copiedTimer = useRef<number | null>(null);
@@ -1263,15 +1321,18 @@ function HistorySection({
 
   useEffect(() => {
     let cancelled = false;
+    const request = ++historyRequest.current;
     setLoading(true);
+    setHasMore(false);
 
     // Typing should not send a query per keystroke.
     const timer = window.setTimeout(
       () => {
-        readHistory(query).then(
+        readHistory(query, 0, HISTORY_PAGE_SIZE).then(
           (next) => {
             if (cancelled) return;
             setEntries(next);
+            setHasMore(next.length === HISTORY_PAGE_SIZE);
             setError(null);
             setLoading(false);
           },
@@ -1287,9 +1348,26 @@ function HistorySection({
 
     return () => {
       cancelled = true;
+      if (historyRequest.current === request) historyRequest.current += 1;
       window.clearTimeout(timer);
     };
   }, [query, reload]);
+
+  async function loadMore() {
+    if (loadingMore || !hasMore) return;
+    const request = historyRequest.current;
+    setLoadingMore(true);
+    try {
+      const next = await readHistory(query, entries.length, HISTORY_PAGE_SIZE);
+      if (request !== historyRequest.current) return;
+      setEntries((current) => [...current, ...next]);
+      setHasMore(next.length === HISTORY_PAGE_SIZE);
+    } catch (reason) {
+      if (request === historyRequest.current) setError(String(reason));
+    } finally {
+      if (request === historyRequest.current) setLoadingMore(false);
+    }
+  }
 
   // A retry with the other provider starts on the session thread: its new row
   // and its result land after the click handler has returned.
@@ -1566,6 +1644,16 @@ function HistorySection({
           })}
         </ol>
       )}
+      {!loading && hasMore && (
+        <button
+          type="button"
+          className="button button-quiet history-load-more"
+          onClick={() => void loadMore()}
+          disabled={loadingMore}
+        >
+          {loadingMore ? "Loading…" : "Load older dictations"}
+        </button>
+      )}
     </section>
   );
 }
@@ -1601,8 +1689,33 @@ function SpeechSection({
   const [savingKey, setSavingKey] = useState<ProviderId | null>(null);
   const [switching, setSwitching] = useState(false);
   const [providerError, setProviderError] = useState<string | null>(null);
+  const [groqModels, setGroqModels] = useState<GroqModel[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
 
   const activeProvider = snapshot?.config.active_provider ?? "groq";
+  const groqKey = snapshot?.config.providers.groq_key;
+
+  useEffect(() => {
+    if (!groqKey) {
+      setGroqModels([]);
+      return;
+    }
+    let cancelled = false;
+    setModelsLoading(true);
+    readGroqModels()
+      .then((models) => {
+        if (!cancelled) setGroqModels(models);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setProviderError(asFailure(error).detail);
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [groqKey]);
 
   async function retryAccess() {
     setRetrying(true);
@@ -1776,6 +1889,42 @@ function SpeechSection({
             </div>
           );
         })}
+        {activeProvider === "groq" && (
+          <div className="row">
+            <dt className="row-label">Groq model</dt>
+            <dd className="row-value">
+              <select
+                className="text-input"
+                aria-label="Groq transcription model"
+                value={snapshot?.config.providers.groq_model ?? ""}
+                disabled={modelsLoading || groqModels.length === 0}
+                onChange={(event) => {
+                  void updateGroqModel(event.target.value)
+                    .then(onSnapshot)
+                    .catch((error: unknown) =>
+                      setProviderError(asFailure(error).detail),
+                    );
+                }}
+              >
+                {groqModels.length === 0 && (
+                  <option value="">
+                    {modelsLoading ? "Loading models…" : "Save a Groq key to load models"}
+                  </option>
+                )}
+                {groqModels
+                  .filter((model) => model.id.toLowerCase().includes("whisper"))
+                  .map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.id}
+                    </option>
+                  ))}
+              </select>
+              <p className="row-hint">
+                Loaded from Groq when Speech settings opens.
+              </p>
+            </dd>
+          </div>
+        )}
       </dl>
 
       {providerError && (
