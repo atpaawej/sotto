@@ -855,6 +855,10 @@ body.pill-body {
   list-style: none;
 }
 
+.history-load-more {
+  margin-top: 18px;
+}
+
 .history-item {
   padding: 18px 0 16px;
   border-bottom: 1px solid var(--rule);

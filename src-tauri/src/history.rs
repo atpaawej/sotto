@@ -151,6 +151,14 @@ pub trait DictationStore: Send + Sync {
     /// Newest first. `query` matches the transcript, cleaned text, provider or
     /// model, case-insensitively; an empty query lists everything.
     fn list(&self, query: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Returns a bounded, newest-first window. Adapters with durable storage
+    /// should apply the bounds in the query rather than materializing History.
+    fn page(&self, query: &str, offset: usize, limit: usize) -> Result<Vec<Entry>, StoreError> {
+        let mut entries = self.list(query)?;
+        let start = offset.min(entries.len());
+        let end = start.saturating_add(limit).min(entries.len());
+        Ok(entries.drain(start..end).collect())
+    }
     /// Returns the row it removed, so the caller can remove the Recording too.
     fn delete(&self, id: &str) -> Result<Option<Entry>, StoreError>;
     fn delete_all(&self) -> Result<Vec<Entry>, StoreError>;
@@ -440,10 +448,16 @@ impl DictationStore for SqliteStore {
     }
 
     fn list(&self, query: &str) -> Result<Vec<Entry>, StoreError> {
+        self.page(query, 0, usize::MAX)
+    }
+
+    fn page(&self, query: &str, offset: usize, limit: usize) -> Result<Vec<Entry>, StoreError> {
         let connection = self.lock()?;
         let needle = query.trim();
         let sql = if needle.is_empty() {
-            format!("SELECT {COLUMNS} FROM dictations ORDER BY created_at_ms DESC, id DESC")
+            format!(
+                "SELECT {COLUMNS} FROM dictations ORDER BY created_at_ms DESC, id DESC LIMIT ?1 OFFSET ?2"
+            )
         } else {
             format!(
                 "SELECT {COLUMNS} FROM dictations
@@ -451,16 +465,29 @@ impl DictationStore for SqliteStore {
                     OR instr(lower(cleaned), lower(?1)) > 0
                     OR instr(lower(provider), lower(?1)) > 0
                     OR instr(lower(model), lower(?1)) > 0
-                 ORDER BY created_at_ms DESC, id DESC"
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?2 OFFSET ?3"
             )
         };
         let mut statement = connection
             .prepare(&sql)
             .map_err(|source| StoreError::Read { source })?;
         let rows = if needle.is_empty() {
-            statement.query_map([], row_to_entry)
+            statement.query_map(
+                rusqlite::params![
+                    limit.min(i64::MAX as usize) as i64,
+                    offset.min(i64::MAX as usize) as i64
+                ],
+                row_to_entry,
+            )
         } else {
-            statement.query_map(rusqlite::params![needle], row_to_entry)
+            statement.query_map(
+                rusqlite::params![
+                    needle,
+                    limit.min(i64::MAX as usize) as i64,
+                    offset.min(i64::MAX as usize) as i64
+                ],
+                row_to_entry,
+            )
         }
         .map_err(|source| StoreError::Read { source })?;
 
@@ -907,7 +934,7 @@ impl History {
         // row cannot be retried with the other provider.
         if let Some(provider) = provider {
             entry.provider = provider.as_str().to_owned();
-            entry.model = model_for(provider).to_owned();
+            entry.model = model_for(provider, "");
         }
         entry.failure = Some(failure.clone());
         entry.injection = Injection::NotAttempted;
@@ -968,7 +995,7 @@ impl History {
             finished_at_ms: None,
             duration_ms: entry.duration_ms,
             provider: other.as_str().to_owned(),
-            model: model_for(other).to_owned(),
+            model: model_for(other, ""),
             transcript: String::new(),
             cleaned: String::new(),
             injection: Injection::NotAttempted,
@@ -1016,6 +1043,12 @@ impl History {
     pub fn list(&self, query: &str) -> Result<Vec<Entry>, Failure> {
         self.store
             .list(query)
+            .map_err(|error| Failure::storage(&error))
+    }
+
+    pub fn page(&self, query: &str, offset: usize, limit: usize) -> Result<Vec<Entry>, Failure> {
+        self.store
+            .page(query, offset, limit)
             .map_err(|error| Failure::storage(&error))
     }
 

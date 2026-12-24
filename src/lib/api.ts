@@ -22,6 +22,7 @@ export interface Config {
   providers: {
     elevenlabs_key: string | null;
     groq_key: string | null;
+    groq_model: string;
   };
   cleanup: Cleanup;
   dictionary: string[];
@@ -80,6 +81,20 @@ export function updateDictionary(dictionary: string[]): Promise<ConfigSnapshot> 
 /** Switching provider never clears the other one's key. */
 export function updateProvider(provider: ProviderId): Promise<ConfigSnapshot> {
   return invoke<ConfigSnapshot>("update_provider", { provider });
+}
+
+export function updateGroqModel(model: string): Promise<ConfigSnapshot> {
+  return invoke<ConfigSnapshot>("update_groq_model", { model });
+}
+
+export interface GroqModel {
+  id: string;
+  active: boolean;
+  contextWindow: number;
+}
+
+export function readGroqModels(): Promise<GroqModel[]> {
+  return invoke<GroqModel[]>("groq_models");
 }
 
 export function updateProviderKey(
@@ -255,9 +270,13 @@ export function retryDictation(): Promise<void> {
   return invoke<void>("dictation_retry");
 }
 
-/** Newest first. An empty query lists everything. */
-export function readHistory(query = ""): Promise<HistoryEntry[]> {
-  return invoke<HistoryEntry[]>("history_list", { query });
+/** Newest first. An empty query lists everything; results are bounded for fast first paint. */
+export function readHistory(
+  query = "",
+  offset = 0,
+  limit = 50,
+): Promise<HistoryEntry[]> {
+  return invoke<HistoryEntry[]>("history_list", { query, offset, limit });
 }
 
 export function readInsights(range: InsightsRange): Promise<InsightsSnapshot> {

@@ -72,11 +72,17 @@ pub fn create(app: &AppHandle, visibility: PillVisibility) -> Result<(), String>
     }
 
     place(&window);
-    let _ = window.set_always_on_top(true);
-    let _ = window.set_visible_on_all_workspaces(true);
+    window
+        .set_always_on_top(true)
+        .map_err(|error| format!("the pill could not stay above other windows: {error}"))?;
+    window
+        .set_visible_on_all_workspaces(true)
+        .map_err(|error| format!("the pill could not stay on every workspace: {error}"))?;
     // Keep cursor events enabled so hover tooltips, click-to-dictate, Cancel,
     // and error dismiss work; `accept_focus(false)` prevents stealing focus.
-    let _ = window.set_ignore_cursor_events(false);
+    window
+        .set_ignore_cursor_events(false)
+        .map_err(|error| format!("the pill could not receive pointer input: {error}"))?;
 
     if visibility == PillVisibility::Always {
         window

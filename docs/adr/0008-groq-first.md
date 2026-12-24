@@ -3,6 +3,10 @@
 > Amended by #8: ElevenLabs Scribe is now wired behind the same `Transcriber`
 > seam. The decision below still holds — Groq stays the default — but the
 > "unwired" consequences no longer apply.
+>
+> Amendment: transcription and Cleanup model choices are
+> populated from Groq's authenticated model catalog and revalidated before
+> saving; the Whisper turbo model remains the initial preference.
 
 The first provider wired up is Groq's Whisper `large-v3-turbo`, not ElevenLabs Scribe. `active_provider` defaults to Groq, and a config written by the walking-skeleton build moves to Groq on load when it never held an ElevenLabs key. ElevenLabs was kept in the config schema so #8 could add its adapter without a version bump.
 
@@ -18,3 +22,4 @@ Scribe v3 may still be the better transcriber. Nothing in the seam assumes other
 - `Providers::elevenlabs_key` stays in the schema so #8 did not need another version bump.
 - The wizard (#8) tests the key with the provider it will actually use, so it reads `active_provider` rather than assuming Groq. The Speech section keeps both keys and can test either one.
 - After #8, both adapters return typed failures through the same vocabulary. Selecting ElevenLabs no longer refuses the dictation; History can re-transcribe a Recording with the other provider and keeps both named results.
+- The Groq model picker reads active IDs from `GET /openai/v1/models`; model IDs are not treated as a static UI catalog.

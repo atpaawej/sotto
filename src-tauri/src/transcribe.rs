@@ -11,6 +11,7 @@ use std::{
 };
 
 use reqwest::blocking::multipart::{Form, Part};
+use serde::{Deserialize, Serialize};
 
 use crate::{audio::MarkedReader, config::ProviderId};
 
@@ -46,6 +47,75 @@ pub struct Transcript {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroqModel {
+    pub id: String,
+    pub active: bool,
+    pub context_window: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsReply {
+    data: Vec<ModelReply>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelReply {
+    id: String,
+    #[serde(default = "model_active")]
+    active: bool,
+    #[serde(default)]
+    context_window: u64,
+}
+
+fn model_active() -> bool {
+    true
+}
+
+pub fn groq_models(key: &str) -> Result<Vec<GroqModel>, TranscribeError> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| TranscribeError::Request {
+            detail: format!("could not create the Groq model request: {error}"),
+        })?;
+    let response = client
+        .get("https://api.groq.com/openai/v1/models")
+        .bearer_auth(key)
+        .send()
+        .map_err(|source| TranscribeError::Network { source })?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = response
+            .text()
+            .map_err(|source| TranscribeError::Network { source })?;
+        return Err(TranscribeError::Unavailable {
+            status: status.as_u16(),
+            message,
+        });
+    }
+    let body = response
+        .text()
+        .map_err(|source| TranscribeError::Network { source })?;
+    let reply: ModelsReply =
+        serde_json::from_str(&body).map_err(|error| TranscribeError::Malformed {
+            detail: format!("could not read Groq's model list: {error}"),
+        })?;
+    let mut models: Vec<_> = reply
+        .data
+        .into_iter()
+        .filter(|model| model.active)
+        .map(|model| GroqModel {
+            id: model.id,
+            active: model.active,
+            context_window: model.context_window,
+        })
+        .collect();
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(models)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TranscribeError {
     #[error("no API key is stored for this provider; add one in Settings")]
@@ -73,18 +143,19 @@ pub trait Transcriber {
 
 /// The adapter for a configured provider. Callers choose a provider; only this
 /// seam knows an endpoint, an auth header and a request shape.
-pub fn transcriber_for(provider: ProviderId) -> Box<dyn Transcriber> {
+pub fn transcriber_for(provider: ProviderId, groq_model: &str) -> Box<dyn Transcriber> {
     match provider {
-        ProviderId::Groq => Box::new(Groq::new()),
+        ProviderId::Groq => Box::new(Groq::new(groq_model)),
         ProviderId::ElevenLabs => Box::new(ElevenLabs::new()),
     }
 }
 
 /// The model each adapter uses, for History rows written before a reply exists.
-pub fn model_for(provider: ProviderId) -> &'static str {
+pub fn model_for(provider: ProviderId, groq_model: &str) -> String {
     match provider {
-        ProviderId::Groq => Groq::DEFAULT_MODEL,
-        ProviderId::ElevenLabs => ElevenLabs::DEFAULT_MODEL,
+        ProviderId::Groq if groq_model.is_empty() => crate::config::DEFAULT_GROQ_MODEL.to_owned(),
+        ProviderId::Groq => groq_model.to_owned(),
+        ProviderId::ElevenLabs => ElevenLabs::DEFAULT_MODEL.to_owned(),
     }
 }
 
@@ -142,21 +213,20 @@ pub struct Groq {
 impl Groq {
     pub const DEFAULT_ENDPOINT: &'static str =
         "https://api.groq.com/openai/v1/audio/transcriptions";
-    pub const DEFAULT_MODEL: &'static str = "whisper-large-v3-turbo";
 
-    pub fn new() -> Self {
+    pub fn new(model: impl Into<String>) -> Self {
         Self {
             endpoint: Self::DEFAULT_ENDPOINT.to_owned(),
-            model: Self::DEFAULT_MODEL.to_owned(),
+            model: model.into(),
         }
     }
 
     /// Points the adapter somewhere else. Tests use this; nothing else should.
     #[cfg(test)]
-    pub fn at(endpoint: impl Into<String>) -> Self {
+    pub fn at(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            model: Self::DEFAULT_MODEL.to_owned(),
+            model: model.into(),
         }
     }
 
@@ -190,7 +260,7 @@ impl Groq {
 
 impl Default for Groq {
     fn default() -> Self {
-        Self::new()
+        Self::new("")
     }
 }
 
@@ -440,7 +510,7 @@ mod tests {
     fn ask(endpoint: &str, key: &str) -> Result<Transcript, TranscribeError> {
         let wav = b"RIFFmock".to_vec();
         let uploaded = Arc::new(Mutex::new(None));
-        Groq::at(endpoint).transcribe(&Request {
+        Groq::at(endpoint, "whisper-model").transcribe(&Request {
             wav: &wav,
             api_key: key,
             language: Some("en"),
@@ -467,7 +537,7 @@ mod tests {
 
         let body = String::from_utf8_lossy(&request.body);
         assert!(body.contains("name=\"model\""));
-        assert!(body.contains(Groq::DEFAULT_MODEL));
+        assert!(body.contains("whisper-model"));
         assert!(body.contains("name=\"file\"; filename=\"speech.wav\""));
         assert!(body.contains("name=\"language\""));
         assert!(body.contains("RIFFmock"), "the audio bytes are the part's body");
@@ -522,7 +592,7 @@ mod tests {
     fn a_missing_key_is_refused_before_any_request() {
         let uploaded = Arc::new(Mutex::new(None));
         let wav = b"RIFFmock".to_vec();
-        let result = Groq::at("http://127.0.0.1:1/never").transcribe(&Request {
+        let result = Groq::at("http://127.0.0.1:1/never", "whisper-model").transcribe(&Request {
             wav: &wav,
             api_key: "   ",
             language: None,
@@ -540,7 +610,7 @@ mod tests {
         let prompt = dictionary_prompt(&["Sotto".to_owned(), " ".to_owned(), "Wayland".to_owned()]);
         assert_eq!(prompt.as_deref(), Some("Sotto, Wayland"));
 
-        Groq::at(&endpoint)
+        Groq::at(&endpoint, "whisper-model")
             .transcribe(&Request {
                 wav: &wav,
                 api_key: "gsk-test",
@@ -667,7 +737,7 @@ mod tests {
     /// The wizard's test and the Speech section's test run through this seam.
     fn adapter_at(provider: ProviderId, endpoint: &str) -> Box<dyn Transcriber> {
         match provider {
-            ProviderId::Groq => Box::new(Groq::at(endpoint)),
+            ProviderId::Groq => Box::new(Groq::at(endpoint, "whisper-model")),
             ProviderId::ElevenLabs => Box::new(ElevenLabs::at(endpoint)),
         }
     }
@@ -708,7 +778,13 @@ mod tests {
 
     #[test]
     fn each_provider_names_the_model_its_adapter_uses() {
-        assert_eq!(model_for(ProviderId::Groq), Groq::DEFAULT_MODEL);
-        assert_eq!(model_for(ProviderId::ElevenLabs), ElevenLabs::DEFAULT_MODEL);
+        assert_eq!(
+            model_for(ProviderId::Groq, ""),
+            crate::config::DEFAULT_GROQ_MODEL
+        );
+        assert_eq!(
+            model_for(ProviderId::ElevenLabs, ""),
+            ElevenLabs::DEFAULT_MODEL
+        );
     }
 }

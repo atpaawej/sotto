@@ -179,8 +179,13 @@ impl Dictation {
             ..
         } = captured.clone();
 
-        let transcriber = transcriber_for(provider);
-        let model = model_for(provider).to_owned();
+        let groq_model = if config.providers.groq_model.is_empty() {
+            crate::config::DEFAULT_GROQ_MODEL
+        } else {
+            &config.providers.groq_model
+        };
+        let transcriber = transcriber_for(provider, groq_model);
+        let model = model_for(provider, groq_model);
         let api_key = config
             .providers
             .key(provider)
@@ -564,6 +569,7 @@ mod tests {
             providers: crate::config::Providers {
                 elevenlabs_key: Some("xi-test".to_owned()),
                 groq_key: Some("gsk-test".to_owned()),
+                ..Default::default()
             },
             ..Default::default()
         };
